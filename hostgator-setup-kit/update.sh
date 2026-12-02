@@ -334,6 +334,22 @@ else
   c_ylw "Vou atualizar para a versão $TARGET_TAG com segurança."
 fi
 
+# ── 1.4 Espaço em disco: a atualização cabe? (#4837) ────────────────────────
+# Antes do preflight porque é local e instantâneo, e antes de QUALQUER escrita
+# porque é o último ponto em que recusar ainda é barato. No incidente que
+# originou esta guarda, o pull morreu no meio com o disco cheio: o app ficou em
+# `Created` e a volta automática falhou seis vezes seguidas — e cada tentativa
+# gravava mais um backup de 1,6 GB, apertando ainda mais o mesmo disco.
+#
+# A conta é conservadora de propósito (imagens em uso + último backup + 20%):
+# quem tem espaço de sobra nem percebe; quem está no limite recebe o número, o
+# motivo e o que fazer, em vez de um `no space left on device` no meio do pull.
+step "Conferindo o espaço em disco"
+if ! checar_espaco_para_atualizacao; then
+  refuse "$(mensagem_de_espaco_curto)"
+fi
+c_grn "✓ espaço em disco: $(kb_em_gb "$ESPACO_LIVRE_KB") livres; esta atualização pede $(kb_em_gb "$ESPACO_NECESSARIO_KB")"
+
 # ── 1.5 Preflight: dá para atualizar sem derrubar o que está no ar? (#1955) ──
 # MEDIDO numa instalação real, reproduzido 2x: sem esta pergunta o update parava
 # os serviços e só descobria a hora que o registro não respondia — aí o fallback
@@ -856,6 +872,29 @@ export APP_IMAGE="${IMG_APP}:${VERSAO_ALVO}"
 export WORKER_IMAGE="${IMG_WORKER}:${VERSAO_ALVO}"
 export SCHEDULER_IMAGE="${IMG_SCHEDULER}:${VERSAO_ALVO}"
 export VOICE_AGENT_IMAGE="${IMG_VOICE_AGENT}:${VERSAO_ALVO}"
+# ── A IDENTIDADE DO BUILD QUE O `up -d` FAZ SOZINHO (#5196) ─────────────────
+#
+# Worker, scheduler e voice-agent têm `build:` ao lado do `image:` e o Compose
+# os constrói sozinhos quando o `pull` acima falha — gravando o resultado SOB A
+# TAG OFICIAL desta versão (`${WORKER_IMAGE}` etc.). Até aqui esse caminho
+# passava ZERO de identidade: a imagem saía com `APP_VERSION=dev` (o default
+# dos Dockerfiles) e sem `org.opencontainers.image.revision`, e o
+# `_runtime.sh` — que lê exatamente esse label — gravava `source_verified:
+# false`. Com `*_PULL_POLICY=missing` no `.env`, a tag já existia no disco e o
+# Docker nunca mais puxava a oficial: a confirmação de versão do parque ficava
+# travada sem ninguém ter pedido build nenhum.
+#
+# `APP_VERSION` é a versão ALVO: o código no disco É ela (o `git checkout` da
+# tag aconteceu lá em cima). `APP_REVISION` é o commit que o `checkout` deixou
+# — a revisão de onde a imagem é construída de verdade —, mas SÓ com a árvore
+# limpa: o `git checkout` mantém mudança local que não diverge da versão nova,
+# e o `COPY . .` a levaria para dentro de uma imagem carimbada como oficial.
+# Árvore suja, ou git que não responde, vai vazia: label vazio é aceito pelo
+# Compose e o `_runtime.sh` já o trata como não-medido (igual a hoje). A regra
+# mora em `revisao_da_arvore_limpa` (_common.sh). Nada de herdar `APP_REVISION`
+# do ambiente: o valor é medido aqui, nunca aceito de fora.
+export APP_VERSION="$VERSAO_ALVO"
+export APP_REVISION="$(revisao_da_arvore_limpa "$PROJECT_DIR")"
 # `gravar_imagens` também cria, só na lacuna, o par VAPID dos avisos com o app
 # fechado (`completar_par_vapid`), e nunca troca um par que já existe. Mora lá
 # dentro, e não numa linha daqui, porque é ela que o update.sh ANTIGO chama
@@ -883,6 +922,24 @@ VOZ_CRIADA="$(completar_segredos_da_voz .env)" || VOZ_CRIADA=""
 # `build_local_permitido` — construir aqui ou recusar, conforme o registro
 # responde ou não.
 if ! dc pull; then
+  # ── A RETENTATIVA QUE FALTAVA (#5196) ─────────────────────────────────────
+  #
+  # MEDIDO na issue: o preflight já confirmou as imagens no GHCR e o pull cai
+  # no meio do download com `read: connection reset by peer` — queda
+  # TRANSITÓRIA da CDN. Sem retentativa, a atualização ia direto para o
+  # build local, que é a mais cara das duas: 15 a 25 min de tela parada
+  # e, antes do #5196, imagem sem versão e sem revisão gravada sob a tag
+  # oficial. Uma segunda tentativa custa os layers que faltam (o Docker
+  # reaproveita o que já baixou) e resolve o caso transitório.
+  #
+  # UMA vez, não um laço: retentativa infinita contra registro fora do ar
+  # trocaria "cai no build local" por "atualização que nunca termina", e o
+  # `up -d` de baixo é justamente quem aciona o portão da #1955.
+  c_ylw "⚠ O pull das imagens da versão ${VERSAO_ALVO} falhou na primeira tentativa."
+  c_ylw "  Queda transitória de rede/CDN é comum: vou tentar o pull UMA vez mais."
+  if dc pull; then
+    c_grn "✓ O pull passou na segunda tentativa — nada será construído aqui por causa dele."
+  else
   # A mensagem distingue os dois casos porque a CAUSA é diferente, e uma frase
   # tranquilizadora sobre o caso errado é o pior desfecho possível. Se a do app
   # veio, o que faltar em worker, scheduler ou voz o Compose constrói sozinho no
@@ -895,16 +952,18 @@ if ! dc pull; then
   # também contam coisas distintas: "o app veio e falta outra peça" × "o app não
   # veio", que aponta para a versão ainda não publicada (ou o pacote privado).
   if dc pull app >/dev/null 2>&1; then
-    c_ylw "⚠ Não consegui puxar todas as imagens da versão ${VERSAO_ALVO}."
+    c_ylw "⚠ Não consegui puxar todas as imagens da versão ${VERSAO_ALVO} (nem na retentativa)."
     c_ylw "  A do app veio; o que faltar é construído aqui (mais lento, mesmo resultado)."
+    c_ylw "  A construção leva a versão e a revisão junto (#5196): não é imagem anônima."
   else
-    c_ylw "⚠ Não consegui puxar a imagem do APP na versão ${VERSAO_ALVO}."
+    c_ylw "⚠ Não consegui puxar a imagem do APP na versão ${VERSAO_ALVO} (nem na retentativa)."
     c_ylw "  Causas comuns: a versão ainda está publicando, ou o pacote está privado no GHCR."
     c_ylw "  Vou tentar subir mesmo assim — se o up -d falhar, quem decide o passo"
     c_ylw "  seguinte é a recuperação: com o registro respondendo ela constrói as"
     c_ylw "  imagens desta versão aqui (15 a 25 min); sem resposta do registro ela"
     c_ylw "  recusa, de propósito, para não gastar a memória desta VPS."
     c_ylw "  Se não subir, rode de novo em alguns minutos."
+  fi
   fi
 fi
 # A rede do proxy externo é declarada como EXTERNA no compose: se ela sumiu
@@ -1072,6 +1131,15 @@ fi
 step "Conferindo as automações"
 ensure_encryption_key .env
 setup_event_log_drain_cron
+
+# ── 8. Devolver o espaço das imagens antigas (#4837) ────────────────────────
+# Só chega aqui quem PROVOU que a versão nova está de pé: o caminho de volta sai
+# antes, com `exit 1` no passo 6, e a imagem da versão anterior é justamente
+# para onde ele vai. Podar antes da prova trocaria "atualização falhou" por
+# "atualização falhou e não há como voltar". Falha da poda é aviso, nunca
+# aborto: a atualização já está concluída, e espaço é o que menos importa agora.
+step "Liberando espaço das imagens antigas"
+podar_imagens_nao_usadas || true
 
 # ── Fim: o banco que não terminou limpo é a ÚLTIMA coisa na tela ─────────────
 # Na v1.27.3 de uma VPS real o aviso do passo 4 ficou soterrado por centenas de
